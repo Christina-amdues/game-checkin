@@ -916,10 +916,12 @@ class CheckinApp(tk.Tk):
             if enabled and not parsed:
                 messagebox.showwarning("时间格式不对", "请按 21:00 这样填(24 小时制)。", parent=dlg)
                 return
-            self.settings["remind_enabled"] = enabled
-            self.settings["remind_time"] = parsed or DEFAULT_REMIND_TIME
-            self._save_settings()
+            # 先把计划任务弄好,成功了再写配置;否则配置和任务会对不上
             ok, msg = install_daily_task(parsed) if (enabled and parsed) else remove_daily_task()
+            if ok:
+                self.settings["remind_enabled"] = enabled
+                self.settings["remind_time"] = parsed or DEFAULT_REMIND_TIME
+                self._save_settings()
             dlg.destroy()
             self.refresh()
             if ok:
