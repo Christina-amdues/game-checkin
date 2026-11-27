@@ -695,6 +695,26 @@ class CheckinApp(tk.Tk):
         self.bg.tag_bind("addbtn", "<Enter>", lambda e: self.bg.configure(cursor="hand2"))
         self.bg.tag_bind("addbtn", "<Leave>", lambda e: self.bg.configure(cursor=""))
 
+        # 提醒设置入口(顶部/侧边找不到的话,这个按钮一直都在)
+        rx1, ry1 = x2 + 10, y1
+        rx2, ry2 = rx1 + 132, y2
+        remind_on = bool(self.settings.get("remind_enabled"))
+        remind_time = self.settings.get("remind_time", DEFAULT_REMIND_TIME)
+        label = f"⏰ 提醒 {remind_time}" if remind_on else "⏰ 提醒未开"
+        self.bg.create_polygon(
+            *self._round_points(rx1, ry1, rx2, ry2, 10),
+            smooth=True, splinesteps=24, fill="#ffffff", outline="",
+            tags=("foot", "remindbtn"),
+        )
+        self.bg.create_text(
+            (rx1 + rx2) / 2, (ry1 + ry2) / 2, text=label,
+            font=(FONT, 9), fill=C_TEXT if remind_on else C_SUB,
+            tags=("foot", "remindbtn"),
+        )
+        self.bg.tag_bind("remindbtn", "<Button-1>", lambda e: self.remind_settings())
+        self.bg.tag_bind("remindbtn", "<Enter>", lambda e: self.bg.configure(cursor="hand2"))
+        self.bg.tag_bind("remindbtn", "<Leave>", lambda e: self.bg.configure(cursor=""))
+
         self._text(
             width - 24, (y1 + y2) / 2, "双击一行打卡 · 右键换背景图",
             self.f_hint, C_SUB if bright else "#eef3fb",
@@ -901,6 +921,7 @@ class CheckinApp(tk.Tk):
             self._save_settings()
             ok, msg = install_daily_task(parsed) if (enabled and parsed) else remove_daily_task()
             dlg.destroy()
+            self.refresh()
             if ok:
                 messagebox.showinfo("提醒设置", msg, parent=self)
             else:
