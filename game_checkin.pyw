@@ -14,12 +14,19 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
+import subprocess
 import sys
 import uuid
 
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import filedialog, messagebox
+
+try:
+    import winsound
+except Exception:  # 非 Windows 或没有 winsound
+    winsound = None
 
 try:
     from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageTk
@@ -60,6 +67,10 @@ ROW_H = 66              # 每行高度
 BTN_W = 82              # 打卡按钮宽度
 GLASS_BLUR = 15         # 玻璃虚化强度
 GLASS_WHITE = 0.54      # 玻璃的白度(0=全透,1=全白)
+
+REMIND_TASK = "游戏打卡每日提醒"   # Windows 计划任务的名字
+DEFAULT_REMIND_TIME = "21:00"
+
 
 
 # ======================================================================
@@ -837,6 +848,96 @@ class CheckinApp(tk.Tk):
         menu.add_command(label="更换背景图…", command=self.choose_background)
         if self.settings.get("background"):
             menu.add_command(label="恢复默认背景", command=self.reset_background)
+        menu.add_separator()
+        menu.add_command(label="提醒设置…", command=self.remind_settings)
+
+    def remind_settings(self):
+        dlg = tk.Toplevel(self)
+        dlg.title("提醒设置")
+        dlg.configure(bg="white")
+        dlg.resizable(False, False)
+        dlg.transient(self)
+
+        body = tk.Frame(dlg, bg="white", padx=22, pady=18)
+        body.pack(fill="both", expand=True)
+
+        var_on = tk.BooleanVar(value=bool(self.settings.get("remind_enabled")))
+        var_time = tk.StringVar(value=self.settings.get("remind_time", DEFAULT_REMIND_TIME))
+
+        tk.Checkbutton(
+            body, text="每天提醒我一次", variable=var_on, bg="white", fg=C_TEXT,
+            activebackground="white", font=(FONT, 10), anchor="w", cursor="hand2",
+        ).pack(anchor="w")
+
+        row = tk.Frame(body, bg="white")
+        row.pack(anchor="w", pady=(10, 0))
+        tk.Label(row, text="时间", font=(FONT, 10), fg=C_SUB, bg="white").pack(side="left")
+        tk.Entry(
+            row, textvariable=var_time, width=7, font=(FONT, 11), relief="flat",
+            bg="#f2f4f7", fg=C_TEXT, justify="center",
+            highlightthickness=1, highlightbackground=C_LINE, highlightcolor=C_ACCENT,
+        ).pack(side="left", padx=(8, 6), ipady=4)
+        tk.Label(row, text="(24 小时制,如 21:00)", font=(FONT, 9), fg=C_SUB, bg="white").pack(side="left")
+
+        tk.Label(
+            body,
+            text="到点如果还有游戏没打卡,会弹窗提醒;全部打完了就不打扰。\n"
+                 "程序没开着也会提醒(靠 Windows 计划任务)。",
+            font=(FONT, 9), fg=C_SUB, bg="white", justify="left", wraplength=330,
+        ).pack(anchor="w", pady=(12, 0))
+
+        row2 = tk.Frame(body, bg="white")
+        row2.pack(fill="x", pady=(16, 0))
+
+        def save():
+            raw = var_time.get()
+            parsed = parse_hhmm(raw)
+            enabled = var_on.get()
+            if enabled and not parsed:
+                messagebox.showwarning("时间格式不对", "请按 21:00 这样填(24 小时制)。", parent=dlg)
+                return
+            self.settings["remind_enabled"] = enabled
+            self.settings["remind_time"] = parsed or DEFAULT_REMIND_TIME
+            self._save_settings()
+            ok, msg = install_daily_task(parsed) if (enabled and parsed) else remove_daily_task()
+            dlg.destroy()
+            if ok:
+                messagebox.showinfo("提醒设置", msg, parent=self)
+            else:
+                messagebox.showerror("提醒设置失败", msg, parent=self)
+
+        def try_now():
+            try:
+                subprocess.Popen(
+                    app_command() + ["--remind"], cwd=APP_DIR,
+                    creationflags=0x08000000, close_fds=True,
+                )
+            except OSError:
+                pass
+
+        tk.Button(
+            row2, text="试一下", font=(FONT, 9), fg=C_SUB, bg="white",
+            activebackground="#eef0f3", relief="flat", bd=0, padx=10, pady=6,
+            cursor="hand2", command=try_now,
+        ).pack(side="left")
+        tk.Button(
+            row2, text="保存", font=(FONT, 10, "bold"), fg="white", bg=C_ACCENT,
+            activebackground=C_ACCENT_DOWN, activeforeground="white",
+            relief="flat", bd=0, padx=18, pady=6, cursor="hand2", command=save,
+        ).pack(side="right")
+        tk.Button(
+            row2, text="取消", font=(FONT, 10), fg=C_SUB, bg="white",
+            activebackground="#eef0f3", activeforeground=C_TEXT,
+            relief="flat", bd=0, padx=14, pady=6, cursor="hand2", command=dlg.destroy,
+        ).pack(side="right", padx=(0, 8))
+
+        dlg.update_idletasks()
+        w, h = dlg.winfo_width(), dlg.winfo_height()
+        px, py = self.winfo_rootx(), self.winfo_rooty()
+        pw, ph = self.winfo_width(), self.winfo_height()
+        dlg.geometry(f"+{px + (pw - w) // 2}+{py + (ph - h) // 3}")
+        dlg.grab_set()
+        dlg.wait_window(dlg)
 
     def choose_background(self):
         path = filedialog.askopenfilename(
@@ -970,7 +1071,188 @@ class CheckinApp(tk.Tk):
             pass
 
 
+# ======================================================================
+# 每日提醒:--remind 模式 + Windows 计划任务
+# ======================================================================
+
+def _pythonw_path() -> str:
+    candidate = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    return candidate if os.path.exists(candidate) else sys.executable
+
+
+def app_command() -> list:
+    """打开主程序的命令行。"""
+    if getattr(sys, "frozen", False):
+        return [sys.executable]
+    return [_pythonw_path(), os.path.join(APP_DIR, "game_checkin.pyw")]
+
+
+def reminder_command() -> str:
+    """计划任务里要执行的命令行(带 --remind)。"""
+    return " ".join(f'"{p}"' for p in app_command() + ["--remind"])
+
+
+def _run_schtasks(args) -> tuple:
+    try:
+        proc = subprocess.run(
+            ["schtasks"] + args, capture_output=True, creationflags=0x08000000
+        )
+    except OSError as exc:
+        return False, str(exc)
+    raw = (proc.stdout or b"") + (proc.stderr or b"")
+    return proc.returncode == 0, raw.decode("gbk", errors="ignore").strip()
+
+
+def task_installed() -> bool:
+    ok, _ = _run_schtasks(["/Query", "/TN", REMIND_TASK])
+    return ok
+
+
+def install_daily_task(time_str: str) -> tuple:
+    if not time_str:
+        return False, "时间格式不对,应该像 21:00 这样"
+    ok, text = _run_schtasks([
+        "/Create", "/F", "/TN", REMIND_TASK,
+        "/TR", reminder_command(),
+        "/SC", "DAILY", "/ST", time_str,
+    ])
+    if ok:
+        return True, f"已设置:每天 {time_str} 检查一次,还没打完就弹窗"
+    return False, text or "创建计划任务失败"
+
+
+def remove_daily_task() -> tuple:
+    ok, text = _run_schtasks(["/Delete", "/F", "/TN", REMIND_TASK])
+    if ok:
+        return True, "已关闭每日提醒"
+    if "找不到" in text or "不存在" in text or "cannot find" in text.lower():
+        return True, "提醒本来就没开"
+    return False, text
+
+
+def parse_hhmm(text):
+    """把 "9:5" "09:05" "21:00" 统一成 HH:MM。"""
+    m = re.fullmatch(r"\s*(\d{1,2})[:：](\d{1,2})\s*", text or "")
+    if not m:
+        return None
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if 0 <= hour < 24 and 0 <= minute < 60:
+        return f"{hour:02d}:{minute:02d}"
+    return None
+
+
+def run_reminder():
+    """--remind 模式:今天有没打完的就弹提醒,全打完就静默退出。"""
+    data_path = os.path.join(writable_dir(), DATA_FILE)
+    settings = load_settings(os.path.join(os.path.dirname(data_path), SETTINGS_FILE))
+    if not settings.get("remind_enabled", True):
+        return
+    data = load_data(data_path)
+    games = data.get("games", [])
+    today = dt.date.today()
+    pending = [g for g in games if today.isoformat() not in g.get("records", [])]
+    if not pending:
+        return
+    ReminderWindow(pending, games).mainloop()
+
+
+class ReminderWindow(tk.Tk):
+    """提醒小窗:置顶、带提示音,列出还没打卡的游戏。"""
+
+    def __init__(self, pending, games):
+        super().__init__()
+        self.title("游戏打卡 · 今日提醒")
+        width, height = 420, 210
+        x = max(0, (self.winfo_screenwidth() - width) // 2)
+        y = max(0, (self.winfo_screenheight() - height) // 2 - 90)
+        self.geometry(f"{width}x{height}+{x}+{y}")
+        self.resizable(False, False)
+        self.configure(bg="white")
+        self.attributes("-topmost", True)
+
+        icon = make_app_icon()
+        if icon is not None:
+            self._icon = icon
+            try:
+                self.iconphoto(True, icon)
+            except tk.TclError:
+                pass
+
+        body = tk.Frame(self, bg="white", padx=22, pady=18)
+        body.pack(fill="both", expand=True)
+
+        done = len(games) - len(pending)
+        tk.Label(
+            body, text="今天还没打完卡", font=(FONT, 14, "bold"),
+            fg=C_TEXT, bg="white", anchor="w",
+        ).pack(anchor="w")
+        tk.Label(
+            body, text=f"已完成 {done} / {len(games)} 个,还剩 {len(pending)} 个",
+            font=(FONT, 9), fg=C_SUB, bg="white", anchor="w",
+        ).pack(anchor="w", pady=(2, 10))
+
+        names = "、".join(g["name"] for g in pending[:4])
+        if len(pending) > 4:
+            names += f" 等 {len(pending)} 个"
+        tk.Label(
+            body, text=names, font=(FONT, 10), fg=C_TEXT, bg="white",
+            anchor="w", justify="left", wraplength=370,
+        ).pack(anchor="w")
+
+        row = tk.Frame(body, bg="white")
+        row.pack(side="bottom", fill="x")
+        tk.Button(
+            row, text="去打卡", font=(FONT, 10, "bold"), fg="white", bg=C_ACCENT,
+            activebackground=C_ACCENT_DOWN, activeforeground="white",
+            relief="flat", bd=0, padx=20, pady=7, cursor="hand2",
+            command=self._open_app,
+        ).pack(side="right")
+        tk.Button(
+            row, text="知道了", font=(FONT, 10), fg=C_SUB, bg="white",
+            activebackground="#eef0f3", activeforeground=C_TEXT,
+            relief="flat", bd=0, padx=14, pady=7, cursor="hand2",
+            command=self.destroy,
+        ).pack(side="right", padx=(0, 8))
+
+        self.after(120, self._alert)
+        self.after(1200, lambda: self.attributes("-topmost", True))
+
+    def _alert(self):
+        try:
+            self.bell()
+        except tk.TclError:
+            pass
+        if winsound is not None:
+            try:
+                winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+            except Exception:
+                pass
+        self.lift()
+
+    def _open_app(self):
+        try:
+            subprocess.Popen(
+                app_command(), cwd=APP_DIR, creationflags=0x08000000, close_fds=True
+            )
+        except OSError:
+            pass
+        self.destroy()
+
+
 def main():
+    if "--remind" in sys.argv[1:]:
+        try:
+            run_reminder()
+        except Exception:
+            import traceback
+
+            try:
+                with open(os.path.join(APP_DIR, "error.log"), "a", encoding="utf-8") as f:
+                    f.write(dt.datetime.now().isoformat(timespec="seconds") + " [remind]\n")
+                    f.write(traceback.format_exc() + "\n")
+            except OSError:
+                pass
+        return
     try:
         app = CheckinApp()
         app.mainloop()
