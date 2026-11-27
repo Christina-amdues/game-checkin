@@ -1113,42 +1113,83 @@ def reminder_command() -> str:
     return " ".join(f'"{p}"' for p in app_command() + ["--remind"])
 
 
-def _run_schtasks(args) -> tuple:
+def _run_hidden(args) -> tuple:
+    """跑一个隐藏窗口的命令,返回 (成功?, 输出)。"""
     try:
-        proc = subprocess.run(
-            ["schtasks"] + args, capture_output=True, creationflags=0x08000000
-        )
+        proc = subprocess.run(args, capture_output=True, creationflags=0x08000000)
     except OSError as exc:
         return False, str(exc)
     raw = (proc.stdout or b"") + (proc.stderr or b"")
+    for enc in ("utf-8", "gbk"):
+        try:
+            return proc.returncode == 0, raw.decode(enc).strip()
+        except UnicodeDecodeError:
+            continue
     return proc.returncode == 0, raw.decode("gbk", errors="ignore").strip()
 
 
+def _ps(script: str) -> tuple:
+    return _run_hidden([
+        "powershell", "-NoProfile", "-NonInteractive",
+        "-ExecutionPolicy", "Bypass", "-Command", script,
+    ])
+
+
+def _task_action() -> tuple:
+    """计划任务要做的事:返回 (可执行文件, 参数)。"""
+    if getattr(sys, "frozen", False):
+        return sys.executable, "--remind"
+    script = os.path.join(APP_DIR, "game_checkin.pyw")
+    return _pythonw_path(), f'"{script}" --remind'
+
+
 def task_installed() -> bool:
-    ok, _ = _run_schtasks(["/Query", "/TN", REMIND_TASK])
-    return ok
+    ok, text = _ps(
+        f"if (Get-ScheduledTask -TaskName '{REMIND_TASK}' -ErrorAction SilentlyContinue) "
+        "{ 'YES' } else { 'NO' }"
+    )
+    return ok and "YES" in text
 
 
 def install_daily_task(time_str: str) -> tuple:
     if not time_str:
         return False, "时间格式不对,应该像 21:00 这样"
-    ok, text = _run_schtasks([
-        "/Create", "/F", "/TN", REMIND_TASK,
-        "/TR", reminder_command(),
-        "/SC", "DAILY", "/ST", time_str,
+    exe, args = _task_action()
+    ok_text = f"已设置:每天 {time_str} 检查一次,还没打完就弹窗"
+
+    # 首选 PowerShell 的 ScheduledTasks 模块:路径是当参数传的,不会被引号/路径规则搞坏
+    script = (
+        "$ErrorActionPreference='Stop';"
+        f"$a = New-ScheduledTaskAction -Execute '{exe}' -Argument '{args}';"
+        f"$t = New-ScheduledTaskTrigger -Daily -At '{time_str}';"
+        f"Register-ScheduledTask -TaskName '{REMIND_TASK}' -Action $a -Trigger $t -Force | Out-Null;"
+        "Write-Output 'DONE'"
+    )
+    ok, text = _ps(script)
+    if ok and "DONE" in text:
+        return True, ok_text
+
+    # 退路:schtasks
+    ok2, text2 = _run_hidden([
+        "schtasks", "/Create", "/F", "/TN", REMIND_TASK,
+        "/TR", reminder_command(), "/SC", "DAILY", "/ST", time_str,
     ])
-    if ok:
-        return True, f"已设置:每天 {time_str} 检查一次,还没打完就弹窗"
-    return False, text or "创建计划任务失败"
+    if ok2:
+        return True, ok_text
+    return False, (text2 or text or "创建计划任务失败")
 
 
 def remove_daily_task() -> tuple:
-    ok, text = _run_schtasks(["/Delete", "/F", "/TN", REMIND_TASK])
+    ok, _ = _ps(
+        f"Unregister-ScheduledTask -TaskName '{REMIND_TASK}' -Confirm:$false -ErrorAction Stop;"
+        "Write-Output 'DONE'"
+    )
     if ok:
         return True, "已关闭每日提醒"
-    if "找不到" in text or "不存在" in text or "cannot find" in text.lower():
-        return True, "提醒本来就没开"
-    return False, text
+    ok2, _ = _run_hidden(["schtasks", "/Delete", "/F", "/TN", REMIND_TASK])
+    if ok2:
+        return True, "已关闭每日提醒"
+    return True, "提醒本来就没开"
 
 
 def parse_hhmm(text):
