@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "games": [
+    {
+      "id": "example-1",
+      "name": "示例游戏 A",
+      "records": ["2026-11-24", "2026-11-25", "2026-11-26"]
+    },
+    {
+      "id": "example-2",
+      "name": "示例游戏 B",
+      "records": ["2026-11-26"]
+    },
+    {
+      "id": "example-3",
+      "name": "示例游戏 C",
+      "records": []
+    }
+  ]
+}
